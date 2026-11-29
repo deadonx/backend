@@ -21,6 +21,24 @@ const REDIS_URL = process.env.REDIS_URL || "rediss://default:gQAAAAAAAcMpAAIgcDI
 const MAX_USERS = parseInt(process.env.MAX_USERS || "500", 10);
 const QUEUE_KEY = 'appie:queue';
 
+// ==========================================
+// 1B. IN-MEMORY LIVE ACTIVE USERS (ZERO REDIS/DB COST)
+// ==========================================
+const activeUsersMap = new Map();
+const ACTIVE_TIMEOUT_MS = 90 * 1000; // 90 seconds bina ping ke offline
+
+function cleanupInactiveUsers() {
+  const now = Date.now();
+  for (const [uid, lastSeen] of activeUsersMap.entries()) {
+    if (now - lastSeen > ACTIVE_TIMEOUT_MS) {
+      activeUsersMap.delete(uid);
+    }
+  }
+}
+
+// Har 60 second mein automatic memory cleanup
+setInterval(cleanupInactiveUsers, 60 * 1000);
+
 const redisOptions = {
   tls: { rejectUnauthorized: false },
   maxRetriesPerRequest: null,
@@ -104,11 +122,29 @@ end
 // 3. REST APIs
 // ==========================================
 app.get('/', (req, res) => {
+  cleanupInactiveUsers();
   res.json({
     status: 'Appie Live',
-    activeUsers: io.engine.clientsCount,
+    activeUsers: activeUsersMap.size,
+    socketUsers: io.engine.clientsCount,
     maxUsers: MAX_USERS
   });
+});
+
+// App se heartbeat ping lene aur live count return karne ke liye
+app.get('/ping', (req, res) => {
+  const uid = String(req.query.uid || '').trim();
+  if (uid) {
+    activeUsersMap.set(uid, Date.now());
+  }
+  cleanupInactiveUsers();
+  res.json({ activeUsers: activeUsersMap.size });
+});
+
+// Admin Panel ke liye live count endpoint
+app.get('/active-users', (req, res) => {
+  cleanupInactiveUsers();
+  res.json({ activeUsers: activeUsersMap.size });
 });
 
 app.get('/getProfile', async (req, res) => {
@@ -199,14 +235,12 @@ io.on('connection', (socket) => {
         let partnerProfile = {};
         try { partnerProfile = JSON.parse(result[1]); } catch (e) {}
 
-        // Pehle wait karne wala = Caller
         io.to(partnerId).emit('matchFound', {
           partnerId: socket.id,
           role: 'caller',
           profile: myProfile
         });
 
-        // Abhi aaya hua = Callee (PeerConnection banakar calleeReady bhejega)
         io.to(socket.id).emit('matchFound', {
           partnerId: partnerId,
           role: 'callee',
@@ -222,7 +256,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Proven calleeReady -> webrtcOffer -> webrtcAnswer -> iceCandidate (2-server safe)
   socket.on('calleeReady', (data) => {
     if (data && data.to) {
       console.log(`📡 calleeReady: ${socket.id} -> ${data.to}`);
