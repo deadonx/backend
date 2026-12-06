@@ -4,10 +4,26 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const Redis = require('ioredis');
 const { createAdapter } = require('@socket.io/redis-adapter');
+const admin = require('firebase-admin');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// ==========================================
+// FIREBASE ADMIN (PUSH NOTIFICATIONS)
+// ==========================================
+if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+  try {
+    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount)
+    });
+    console.log('🔔 Firebase Admin Ready for Push Notifications');
+  } catch (e) {
+    console.error('Firebase Admin Init Error:', e.message);
+  }
+}
 
 const server = http.createServer(app);
 
@@ -145,6 +161,56 @@ app.get('/ping', (req, res) => {
 app.get('/active-users', (req, res) => {
   cleanupInactiveUsers();
   res.json({ activeUsers: activeUsersMap.size });
+});
+
+// Push Notification bhejne ka route
+app.post('/send-chat-notification', async (req, res) => {
+  const { receiverUid, senderName, messageText, senderUid } = req.body;
+  if (!receiverUid || !senderName || !messageText) {
+    return res.status(400).json({ error: 'Missing fields' });
+  }
+
+  try {
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/public_profiles?uid=eq.${receiverUid}&select=fcm_token`,
+      {
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+        }
+      }
+    );
+    const data = await response.json();
+    const token = Array.isArray(data) && data[0] ? data[0].fcm_token : '';
+
+    if (!token) {
+      return res.json({ success: false, reason: 'No FCM token found' });
+    }
+
+    await admin.messaging().send({
+      token: token,
+      notification: {
+        title: senderName,
+        body: messageText
+      },
+      data: {
+        senderUid: String(senderUid || ''),
+        senderName: String(senderName || '')
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          sound: 'default',
+          channelId: 'appie_chat_channel'
+        }
+      }
+    });
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('FCM Send Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/getProfile', async (req, res) => {
